@@ -1,0 +1,24 @@
+finance_backend/
+├── src/
+│   ├── config/
+│   │   └── db.js
+│   ├── models/
+│   │   ├── User.js
+│   │   └── Record.js
+│   ├── middleware/
+│   │   ├── auth.js
+│   │   └── roles.js
+│   ├── routes/
+│   │   ├── auth.js
+│   │   ├── users.js
+│   │   ├── records.js
+│   │   └── dashboard.js
+│   ├── controllers/
+│   │   ├── auth.controller.js
+│   │   ├── users.controller.js
+│   │   ├── records.controller.js
+│   │   └── dashboard.controller.js
+│   └── app.js
+├── .env
+├── .env.example
+└── package.json

@@ -1,0 +1,408 @@
+# Finance Backend — Complete Flow of Work
+
+## How the System Works (Big Picture)
+
+
+Client (Postman / Frontend)
+        │
+        ▼
+   Express App (app.js)
+        │
+        ▼
+   Route  (/auth, /users, /records, /dashboard)
+        │
+        ▼
+   Middleware (auth.js → verify token → roles.js → check role)
+        │
+        ▼
+   Controller (business logic)
+        │
+        ▼
+   Mongoose Model (MongoDB query)
+        │
+        ▼
+   MongoDB Database
+        │
+        ▼
+   JSON Response back to Client
+```
+
+---
+
+## Flow 1 — Register & Login
+
+```
+Client sends POST /auth/register
+        │
+        ▼
+auth.js route → register controller
+        │
+        ▼
+Check if email already exists in DB
+        │
+    ┌───┴───┐
+  exists   not exists
+    │           │
+  400 error   Hash password (bcryptjs)
+                │
+                ▼
+           Save new User to MongoDB
+                │
+                ▼
+           Sign JWT token (jsonwebtoken)
+                │
+                ▼
+           Return { token, user } to client
+```
+
+```
+Client sends POST /auth/login
+        │
+        ▼
+Find user by email in DB
+        │
+    ┌───┴───┐
+ not found  found
+    │           │
+  401 error   Compare password (bcrypt.compare)
+                │
+            ┌───┴───┐
+          wrong    correct
+            │           │
+          401 error   Check isActive
+                        │
+                    ┌───┴───┐
+                 inactive  active
+                    │           │
+                  403 error   Sign JWT
+                                │
+                                ▼
+                          Return { token, user }
+```
+
+---
+
+## Flow 2 — Every Protected Request
+
+This runs on **every route** that requires login:
+
+```
+Client sends request with:
+Authorization: Bearer eyJhbGci...
+        │
+        ▼
+auth.js middleware
+        │
+        ▼
+Extract token from header
+        │
+    ┌───┴──────┐
+ no token    token found
+    │               │
+  401 error    jwt.verify(token, SECRET)
+                    │
+                ┌───┴───┐
+             invalid   valid
+                │           │
+              401 error   Find user by id in DB
+                                │
+                            ┌───┴───┐
+                         not found  found
+                            │           │
+                          401 error   Check isActive
+                                        │
+                                    ┌───┴───┐
+                                 inactive  active
+                                    │           │
+                                  403 error   Attach user to req.user
+                                                │
+                                                ▼
+                                          Next middleware / controller
+```
+
+---
+
+## Flow 3 — Role Check
+
+Runs right after auth middleware on role-protected routes:
+
+```
+req.user is set (from auth middleware)
+        │
+        ▼
+roles.js middleware
+requireRoles("admin")  or  requireRoles("viewer", "analyst", "admin")
+        │
+        ▼
+Check if req.user.role is in allowed roles list
+        │
+    ┌───┴───┐
+  not in   in list
+    │           │
+  403 error   next() → controller runs
+```
+
+---
+
+## Flow 4 — Create a Financial Record
+
+```
+Admin sends POST /records
+{
+  amount: 5000,
+  type: "income",
+  category: "Salary",
+  date: "2026-04-01",
+  notes: "April salary"
+}
+        │
+        ▼
+protect middleware → verify token → attach req.user
+        │
+        ▼
+requireRoles("admin") → confirm role
+        │
+        ▼
+express-validator → validate fields
+        │
+    ┌───┴──────────┐
+ invalid fields   valid fields
+    │                   │
+  422 error        records.controller → createRecord
+                        │
+                        ▼
+                  Build record object:
+                  { ...req.body, createdBy: req.user._id }
+                        │
+                        ▼
+                  Save to MongoDB (Record.create)
+                        │
+                        ▼
+                  Return saved record 201
+```
+
+---
+
+## Flow 5 — List Records with Filters
+
+```
+Any user sends GET /records?type=expense&category=food&from=2026-01-01&page=2&limit=10
+        │
+        ▼
+protect middleware → verify token
+        │
+        ▼
+records.controller → listRecords
+        │
+        ▼
+Build MongoDB filter object from query params:
+  {
+    type: "expense",
+    category: { $regex: "food", $options: "i" },
+    date: { $gte: 2026-01-01 },
+    isDeleted: false   ← always added by model pre-hook
+  }
+        │
+        ▼
+Run two DB queries in parallel (Promise.all):
+  ┌─────────────────────┐     ┌──────────────────────────┐
+  Record.find(filter)         Record.countDocuments(filter)
+  .sort({ date: -1 })
+  .skip(10)  ← (page-1)*limit
+  .limit(10)
+  .populate("createdBy", "name email")
+  └─────────────────────┘     └──────────────────────────┘
+        │
+        ▼
+Return paginated response:
+  {
+    total: 45,
+    page: 2,
+    pages: 5,
+    records: [ ... ]
+  }
+```
+
+---
+
+## Flow 6 — Soft Delete a Record
+
+```
+Admin sends DELETE /records/:id
+        │
+        ▼
+protect + requireRoles("admin")
+        │
+        ▼
+records.controller → deleteRecord
+        │
+        ▼
+Record.findByIdAndUpdate(id, { isDeleted: true })
+        │
+        ▼
+Record still exists in MongoDB
+but isDeleted: true
+        │
+        ▼
+Model pre-hook on all find() queries:
+  .where({ isDeleted: false })
+        │
+        ▼
+Record never appears in any listing
+or dashboard again
+        │
+        ▼
+Return 204 No Content to client
+```
+
+---
+
+## Flow 7 — Dashboard Summary
+
+```
+Any user sends GET /dashboard
+        │
+        ▼
+protect middleware → verify token
+requireRoles("viewer", "analyst", "admin")
+        │
+        ▼
+dashboard.controller → getDashboard
+        │
+        ▼
+Run 4 MongoDB aggregations in parallel:
+
+┌──────────────────┐  ┌────────────────────┐  ┌─────────────────────┐  ┌──────────────────┐
+  Group by type        Group by category       Group by month+type      Find last 10 records
+  sum amounts          sum amounts             sum amounts              sort by createdAt
+  → totalIncome        → categoryTotals        → monthlyTrends          → recentRecords
+  → totalExpenses
+└──────────────────┘  └────────────────────┘  └─────────────────────┘  └──────────────────┘
+        │
+        ▼
+Calculate:
+  netBalance = totalIncome - totalExpenses
+        │
+        ▼
+Shape monthly trends into:
+  { "2026-01": { income: 10000, expense: 7000 } }
+  { "2026-02": { income: 12000, expense: 8000 } }
+        │
+        ▼
+Return full dashboard object to client
+```
+
+---
+
+## Flow 8 — Validation Error
+
+```
+Client sends POST /records with missing/bad fields:
+{ amount: -500, type: "unknown" }
+        │
+        ▼
+express-validator runs checks:
+  amount: isFloat({ min: 0.01 }) → FAILS (negative)
+  type: isIn(["income","expense"]) → FAILS (unknown)
+        │
+        ▼
+validationResult(req).isEmpty() → false
+        │
+        ▼
+Return 422 immediately, controller never runs:
+{
+  "errors": [
+    { "field": "amount", "message": "Amount must be > 0" },
+    { "field": "type",   "message": "Invalid value" }
+  ]
+}
+```
+
+---
+
+## Request Lifecycle Summary
+
+```
+Incoming Request
+      │
+      ▼
+app.js → express.json() parses body
+      │
+      ▼
+Route matched  (/records, /users, /dashboard, /auth)
+      │
+      ▼
+protect middleware  ──── no/bad token ──→  401
+      │
+      ▼
+requireRoles()  ──── wrong role ──→  403
+      │
+      ▼
+express-validator  ──── bad input ──→  422
+      │
+      ▼
+Controller runs
+      │
+      ▼
+Mongoose queries MongoDB
+      │
+   ┌──┴──┐
+ error   success
+   │         │
+  500       200 / 201 / 204
+   │
+global error handler in app.js
+```
+
+---
+
+## Data Relationships in MongoDB
+
+```
+User
+ ├── _id
+ ├── name
+ ├── email
+ ├── password (hashed, never returned)
+ ├── role: "viewer" | "analyst" | "admin"
+ └── isActive: true | false
+
+FinancialRecord
+ ├── _id
+ ├── amount
+ ├── type: "income" | "expense"
+ ├── category
+ ├── date
+ ├── notes
+ ├── isDeleted: false  ← soft delete flag
+ └── createdBy → ref: User._id
+                  (populated as { name, email } on GET)
+```
+
+---
+
+## Token Flow
+
+```
+Login
+  │
+  ▼
+Server signs JWT:
+  payload = { id: user._id }
+  secret  = JWT_SECRET (from .env)
+  expiry  = 7 days
+  │
+  ▼
+Client stores token
+
+Every request
+  │
+  ▼
+Client sends:  Authorization: Bearer <token>
+  │
+  ▼
+Server decodes → gets user id → fetches user from DB
+  │
+  ▼
+req.user = full user object (available in all controllers)
+```
